@@ -139,6 +139,7 @@ def rate_advice(game_fps: float | None, test: bool, even: bool = False) -> str:
 class Stats:
     proc_interp_ms: list[float] = field(default_factory=list)  # tick processing when we interpolate
     proc_other_ms: list[float] = field(default_factory=list)  # tick processing otherwise
+    gpu_interp_ms: list[float] = field(default_factory=list)  # GPU interpolation time (CUDA events, gpu_out)
     sink_ms: list[float] = field(default_factory=list)  # time spent in display/encode
     queue_ms: list[float] = field(default_factory=list)  # arrival -> processing starts (backlog)
     score_ms: list[float] = field(default_factory=list)  # --score, done after the frame is shown
@@ -236,6 +237,7 @@ class Stats:
         lines += self.delay_tests
         lines[0] += f"  ({n / max(self.wall_s, 1e-9):.1f} ticks/s)"
         rows = (("processing, interp ticks", self.proc_interp_ms), ("processing, other ticks", self.proc_other_ms),
+                ("GPU interp (CUDA events)", self.gpu_interp_ms),
                 ("display/encode", self.sink_ms), ("scoring, after display", self.score_ms),
                 ("queueing (backlog)", self.queue_ms),
                 ("real frame arrival->presented", self.real_delay_ms))
@@ -426,7 +428,7 @@ class Pipeline:
                 pending_gpu_events[-1][1].synchronize()
             while pending_gpu_events and (sync or pending_gpu_events[0][1].query()):
                 ev_s, ev_e = pending_gpu_events.popleft()
-                st.proc_interp_ms.append(float(ev_s.elapsed_time(ev_e)))
+                st.gpu_interp_ms.append(float(ev_s.elapsed_time(ev_e)))
                 event_pool.append((ev_s, ev_e))
 
         def interp_timed(s: int, t: float) -> torch.Tensor:
@@ -656,7 +658,6 @@ class Pipeline:
 
             to_score = None
             early_cmd = None  # 90/120 Hz: the first of this tick's two frames, already shown
-            interp_gpu_timed = False
             mid_t = 0.5  # the generated frame this tick ends on
             # Behind = waiting frames, not decode time: a Remote Play frame's arrival is before its ~3-11 ms decode.
             t_avail = tick.t_arrival if tick.t_ready is None else tick.t_ready
@@ -685,7 +686,7 @@ class Pipeline:
                 if not extra_ok:
                     st.quarter_skipped += 1
                     return False
-                early_cmd = present(self._generated(it.interpolate(slot, t), gpu_out), ov_text)
+                early_cmd = present(self._generated(interp_timed(slot, t), gpu_out), ov_text)
                 st.quarter_shown += 1
                 return True
 
@@ -748,11 +749,7 @@ class Pipeline:
                             frame = pl.a.frame
                         else:
                             slot = self._timed_pair(pl.a, pl.b, slot, in_slot)
-                            if k == len(phases) - 1:
-                                frame = self._generated(interp_timed(slot, pl.t), gpu_out)
-                                interp_gpu_timed = cuda_timing
-                            else:
-                                frame = self._generated(it.interpolate(slot, pl.t), gpu_out)
+                            frame = self._generated(interp_timed(slot, pl.t), gpu_out)
                         st.uneven_waits += pl.waiting
                         if k < len(phases) - 1:
                             early_cmd = present(frame, ov_text) or early_cmd
@@ -772,7 +769,6 @@ class Pipeline:
                     pass  # shown above
                 elif action is Action.INTERP:
                     out = self._generated(interp_timed(slot, mid_t), gpu_out)
-                    interp_gpu_timed = cuda_timing
                     # --score has ground truth only at the midpoint
                     if gt_fn is not None and key_gpu is not None and mid_t == 0.5:
                         to_score = (key_frame, key_content)  # scored once the frame is on screen
@@ -794,11 +790,7 @@ class Pipeline:
 
             t_ready = time.perf_counter()
             last_proc = (t_ready - t0) * 1000
-            if action is Action.INTERP:
-                if not interp_gpu_timed:
-                    st.proc_interp_ms.append(last_proc)
-            else:
-                st.proc_other_ms.append(last_proc)
+            (st.proc_interp_ms if action is Action.INTERP else st.proc_other_ms).append(last_proc)
             st.actions[action.value] += 1
             if on_tick is not None:
                 on_tick(tick, diff, action, last_proc, t0)

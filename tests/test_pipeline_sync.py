@@ -8,7 +8,7 @@ import torch
 
 from framegen.cadence import DuplicateDetector
 from framegen.io import Tick
-from framegen.pipeline import Pipeline
+from framegen.pipeline import Pipeline, Stats
 from framegen.settings import Settings
 
 
@@ -129,9 +129,14 @@ def test_async_cuda_event_timing_drain_and_teardown_mocked(monkeypatch):
 
     interp_count = st.actions["interp"]
     assert interp_count >= 3
-    assert len(st.proc_interp_ms) == interp_count
+    assert len(st.gpu_interp_ms) == interp_count
     # All values come from _FakeEvent.elapsed_time (100.25, 101.25, ...), never CPU last_proc.
-    assert all(ms >= 100.0 and ms % 1.0 == 0.25 for ms in st.proc_interp_ms), st.proc_interp_ms
+    assert all(ms >= 100.0 and ms % 1.0 == 0.25 for ms in st.gpu_interp_ms), st.gpu_interp_ms
+    # proc_interp_ms continues to record whole-tick CPU processing times.
+    assert len(st.proc_interp_ms) == interp_count
+    assert all(0.0 <= ms < 100.0 for ms in st.proc_interp_ms), st.proc_interp_ms
+    assert "GPU interp (CUDA events)" in st.summary()
+    assert "GPU interp" not in Stats(gpu_interp_ms=[1.5], private=True).summary()
     # Event pairs are reused from event_pool once query() returns True.
     allocated_pairs = len(created_events) // 2
     assert allocated_pairs < interp_count
@@ -150,12 +155,13 @@ def test_async_cuda_event_timing_drain_and_teardown_mocked(monkeypatch):
     )
     assert st_quit.exit == "quit"
     assert st_quit.actions["interp"] >= 1
+    assert len(st_quit.gpu_interp_ms) == st_quit.actions["interp"]
     assert len(st_quit.proc_interp_ms) == st_quit.actions["interp"]
     assert len(synced_events) == 1
 
 
 def test_async_cuda_event_timing_without_per_tick_sync(monkeypatch):
-    """gpu_out=True uses async cuda.Event pairs for proc_interp_ms with zero per-tick Stream.synchronize()."""
+    """gpu_out=True uses async cuda.Event pairs for gpu_interp_ms while proc_interp_ms keeps whole-tick times."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
 
@@ -216,5 +222,7 @@ def test_async_cuda_event_timing_without_per_tick_sync(monkeypatch):
     )
     assert sync_calls == 0
     assert st.actions["interp"] > 0
+    assert len(st.gpu_interp_ms) == st.actions["interp"]
+    assert all(math.isfinite(ms) and ms > 0.0 for ms in st.gpu_interp_ms), st.gpu_interp_ms
     assert len(st.proc_interp_ms) == st.actions["interp"]
-    assert all(math.isfinite(ms) and ms > 0.0 for ms in st.proc_interp_ms), st.proc_interp_ms
+    assert all(math.isfinite(ms) and ms >= 0.0 for ms in st.proc_interp_ms), st.proc_interp_ms
