@@ -761,9 +761,14 @@ class GLWindowSink:
             self._hint_next = now + 20.0
             self.toast(self.KEYS_HINT, 3.0 if self.hotkeys is None else 6.0)
 
+    def _vsr_rcas(self) -> float | None:
+        s = getattr(self.settings, "vsr_sharpness", "off")
+        return float(s) if self.fsr is not None and s != "off" else None
+
     def _name(self, mode: str) -> str:
         if mode == "vsr":
-            return f"RTX VSR q{self.vsr.quality if self.vsr is not None else self.settings.vsr_quality}"
+            q = self.vsr.quality if self.vsr is not None else self.settings.vsr_quality
+            return f"RTX VSR q{q}" + (" + RCAS" if self._vsr_rcas() is not None else "")
         return self.NAMES[mode]
 
     def _vsr_ready(self) -> bool:
@@ -915,9 +920,9 @@ class GLWindowSink:
         return value in self.choices.get(key, (value,))
 
     def disabled(self, key: str) -> str | None:
-        if key == "vsr_quality" and self.vsr is None and self._vsr_args is None:
+        if key in ("vsr_quality", "vsr_sharpness") and self.vsr is None and self._vsr_args is None:
             return f"RTX VSR isn't available: {self.vsr_why}."
-        if key == "fsr_sharpness" and self.fsr is None:
+        if key in ("fsr_sharpness", "vsr_sharpness") and self.fsr is None:
             return "FSR 1 couldn't start on this GPU."
         return self.unavailable.get(key)
 
@@ -1316,7 +1321,13 @@ class GLWindowSink:
                 self.fsr.draw(self.tex, self.w, self.h, fbo, 0, 0, dw, dh)
                 flip_in = True  # (FSR draws upright)
             elif upscale and mode == "vsr":
-                src, flip_in = self._vsr_render(dw, dh)[0], False
+                if (sharp := self._vsr_rcas()) is not None:
+                    vsr_tex = self._vsr_render(dw, dh)[0]
+                    src, fbo = self.look_gl.input_target(dw, dh)
+                    self.fsr.sharpen(vsr_tex, fbo, 0, 0, dw, dh, sharp)
+                    flip_in = True
+                else:
+                    src, flip_in = self._vsr_render(dw, dh)[0], False
             else:
                 src, flip_in = self.tex, False  # the look's first pass resizes it
             self.look_gl.draw(plan, src, flip_in, target, x0, y0, dw, dh, True, self._frame_no)
@@ -1326,7 +1337,8 @@ class GLWindowSink:
             self.fsr.draw(self.tex, self.w, self.h, target, x0, y0, dw, dh)
             GL.glViewport(0, 0, fw, fh)
         elif upscale and mode == "vsr":
-            self._vsr_draw(x0, y0, dw, dh)
+            self._vsr_draw(target, x0, y0, dw, dh)
+            GL.glViewport(0, 0, fw, fh)
         else:
             self._plain(x0, y0, dw, dh)
         if pano:
@@ -1357,9 +1369,13 @@ class GLWindowSink:
         self.blitter.copy(self.tex, self.w, self.h, self.fbo, (0, 0, self.w, self.h), (x0, y0 + dh, x0 + dw, y0),
                           True)
 
-    def _vsr_draw(self, x0: int, y0: int, dw: int, dh: int) -> None:
-        """RTX VSR from the staged RGBA frame straight into a window-sized GL texture, then a 1:1 blit."""
+    def _vsr_draw(self, target: int, x0: int, y0: int, dw: int, dh: int) -> None:
+        """RTX VSR from the staged RGBA frame straight into a window-sized GL texture, then either an RCAS
+        sharpening pass or a 1:1 blit."""
         tex, fbo = self._vsr_render(dw, dh)
+        if (sharp := self._vsr_rcas()) is not None:
+            self.fsr.sharpen(tex, target, x0, y0, dw, dh, sharp)
+            return
         self.blitter.copy(tex, dw, dh, fbo, (0, 0, dw, dh), (x0, y0 + dh, x0 + dw, y0), False)
 
     def _vsr_render(self, dw: int, dh: int) -> tuple[int, int]:
